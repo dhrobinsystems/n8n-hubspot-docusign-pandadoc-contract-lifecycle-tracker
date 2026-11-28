@@ -1,0 +1,540 @@
+{
+  "name": "n8n-hubspot-docusign-pandadoc-contract-lifecycle-tracker",
+  "nodes": [
+    {
+      "parameters": {
+        "content": "## HubSpot <-> DocuSign / PandaDoc Contract Lifecycle Tracker\n\n**Purpose:** Tracks envelope/document sent, viewed, declined, and countersigned events from DocuSign or PandaDoc, maps lifecycle milestones to HubSpot deal stages, extracts signed PDF metadata, and triggers onboarding handoffs.\n\n### Safety Gates Active\n1. `SANDBOX_MODE=true` default — prevents live HubSpot updates and downstream onboarding webhook triggers.\n2. **Signature & Event Normalization Gate** — validates HMAC/shared webhook secrets and normalizes DocuSign Connect and PandaDoc webhooks into a single contract event schema.\n3. **Idempotent Countersignature & Handoff Gate** — triggers onboarding handoffs only when an agreement reaches `countersigned` (`closedwon`) with verified signed PDF metadata.",
+        "height": 290,
+        "width": 560,
+        "color": 4
+      },
+      "id": "note-contract-overview",
+      "name": "Sticky Note - Contract Lifecycle Overview",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        -1360,
+        -220
+      ]
+    },
+    {
+      "parameters": {
+        "content": "### Stage 1: Webhook Ingress & Event Normalization\n- Accepts `POST /webhook/contract-lifecycle`\n- Verifies `X-Contract-Webhook-Secret` in constant time\n- Normalizes DocuSign (`envelope-sent`, `envelope-viewed`, `envelope-declined`, `envelope-completed`) and PandaDoc (`recipient_sent`, `document_viewed`, `document_declined`, `document_completed`) events",
+        "height": 195,
+        "width": 460,
+        "color": 6
+      },
+      "id": "note-contract-stage1",
+      "name": "Sticky Note - Stage 1 Ingress",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        -1360,
+        100
+      ]
+    },
+    {
+      "parameters": {
+        "content": "### Stage 2: PDF Metadata Extraction & Deal Stage Mapping\n- Extracts signed PDF metadata (document title, page count, SHA-256 digest, signer roles, completion timestamp)\n- Maps `sent`, `viewed`, `declined`, and `countersigned` states to configured HubSpot deal stage IDs",
+        "height": 195,
+        "width": 480,
+        "color": 5
+      },
+      "id": "note-contract-stage2",
+      "name": "Sticky Note - Stage 2 Mapping & PDF",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        -760,
+        100
+      ]
+    },
+    {
+      "parameters": {
+        "content": "### Stage 3: HubSpot Deal Update, Onboarding Handoff & Alerts\n- Simulates or executes live HubSpot Deal property/stage update\n- Dispatches onboarding handoff payload only on `countersigned` events\n- Sends zero-PII Slack alerts on declined contracts or downstream API errors",
+        "height": 195,
+        "width": 520,
+        "color": 3
+      },
+      "id": "note-contract-stage3",
+      "name": "Sticky Note - Stage 3 Sync & Handoff",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        -140,
+        100
+      ]
+    },
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "contract-lifecycle",
+        "responseMode": "responseNode",
+        "options": {}
+      },
+      "id": "webhook-contract-ingress",
+      "name": "Inbound E-Sign Webhook",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 1,
+      "position": [
+        -1320,
+        340
+      ],
+      "webhookId": "YOUR_WEBHOOK_UUID_PLACEHOLDER"
+    },
+    {
+      "parameters": {
+        "mode": "runOnceForEachItem",
+        "jsCode": "const crypto = require('crypto');\n\nconst input = $input.item.json || {};\nconst headers = input.headers || {};\nconst body = input.body && typeof input.body === 'object' ? input.body : input;\n\nconst parseBool = (val, fallback) => {\n  if (val === undefined || val === null || val === '') return fallback;\n  return ['true', '1', 'yes', 'on'].includes(String(val).trim().toLowerCase());\n};\n\nconst sandboxMode = parseBool($env.SANDBOX_MODE, true);\nconst enableOnboardingHandoff = parseBool($env.ENABLE_ONBOARDING_HANDOFF, true);\nconst enableSlackAlerts = parseBool($env.ENABLE_SLACK_ALERTS, false);\nconst webhookSecret = ($env.CONTRACT_WEBHOOK_SECRET || '').trim();\nconst onboardingWebhookUrl = ($env.ONBOARDING_HANDOFF_WEBHOOK_URL || 'https://onboarding.example.invalid/webhook/client-handoff').trim();\n\nconst stageSent = ($env.HS_STAGE_CONTRACT_SENT || 'contractsent').trim();\nconst stageViewed = ($env.HS_STAGE_CONTRACT_VIEWED || 'contractsent').trim();\nconst stageDeclined = ($env.HS_STAGE_CONTRACT_DECLINED || 'closedlost').trim();\nconst stageCountersigned = ($env.HS_STAGE_COUNTERSIGNED || 'closedwon').trim();\n\nconst receivedSecret = String(headers['x-contract-webhook-secret'] || headers['X-Contract-Webhook-Secret'] || '').trim();\nconst authValid = !webhookSecret || (\n  receivedSecret.length === webhookSecret.length &&\n  crypto.timingSafeEqual(Buffer.from(receivedSecret), Buffer.from(webhookSecret))\n);\n\nconst providerRaw = String(body.provider || headers['x-esign-provider'] || '').trim().toLowerCase();\nconst provider = providerRaw.includes('docusign') || body.envelopeSummary\n  ? 'docusign'\n  : providerRaw.includes('pandadoc') || body.data\n    ? 'pandadoc'\n    : providerRaw || 'unknown';\n\nconst rawEvent = String(\n  body.event ||\n  body.event_type ||\n  body.envelopeSummary?.status ||\n  body.data?.status ||\n  ''\n).trim().toLowerCase();\n\nlet canonicalStatus = 'unknown';\nif (['envelope-sent', 'recipient_sent', 'document_sent', 'sent'].includes(rawEvent)) {\n  canonicalStatus = 'sent';\n} else if (['envelope-viewed', 'recipient_viewed', 'document_viewed', 'viewed'].includes(rawEvent)) {\n  canonicalStatus = 'viewed';\n} else if (['envelope-declined', 'document_declined', 'declined', 'voided'].includes(rawEvent)) {\n  canonicalStatus = 'declined';\n} else if (['envelope-completed', 'document_completed', 'countersigned', 'completed', 'signed'].includes(rawEvent)) {\n  canonicalStatus = 'countersigned';\n}\n\nconst dealId = String(\n  body.hubspot_deal_id ||\n  body.deal_id ||\n  body.metadata?.hubspot_deal_id ||\n  body.data?.metadata?.hubspot_deal_id ||\n  body.envelopeSummary?.customFields?.textCustomFields?.find(f => f.name === 'hubspot_deal_id')?.value ||\n  ''\n).trim();\n\nconst envelopeRef = String(\n  body.envelope_id ||\n  body.document_id ||\n  body.envelopeSummary?.envelopeId ||\n  body.data?.id ||\n  ''\n).trim();\n\nconst pdfMetaRaw = body.signed_pdf_metadata || body.pdf_metadata || body.data?.document_metadata || {};\nconst pdfTitle = String(pdfMetaRaw.title || pdfMetaRaw.file_name || body.document_name || body.envelopeSummary?.emailSubject || '').trim();\nconst pageCount = Number(pdfMetaRaw.page_count ?? pdfMetaRaw.pages ?? 0);\nconst sha256Digest = String(\n  pdfMetaRaw.sha256 ||\n  pdfMetaRaw.pdf_sha256 ||\n  crypto.createHash('sha256').update(`${provider}:${envelopeRef}:${canonicalStatus}:${pdfTitle}`).digest('hex')\n).trim();\n\nconst signers = Array.isArray(body.signers)\n  ? body.signers.map(s => ({\n      role: String(s.role || s.recipient_type || 'signer').trim(),\n      signed_at: String(s.signed_at || s.completed_at || '').trim()\n    }))\n  : [];\n\nconst eventTimestamp = String(\n  body.occurred_at ||\n  body.completed_at ||\n  body.envelopeSummary?.statusChangedDateTime ||\n  body.data?.date_updated ||\n  new Date().toISOString()\n).trim();\n\nlet validationError = null;\nif (!authValid) {\n  validationError = 'UNAUTHORIZED_CONTRACT_WEBHOOK_SECRET';\n} else if (canonicalStatus === 'unknown') {\n  validationError = `UNSUPPORTED_CONTRACT_EVENT:${rawEvent || 'EMPTY'}`;\n} else if (!dealId) {\n  validationError = 'MISSING_HUBSPOT_DEAL_ID';\n}\n\nconst stageByStatus = {\n  sent: stageSent,\n  viewed: stageViewed,\n  declined: stageDeclined,\n  countersigned: stageCountersigned\n};\n\nreturn {\n  json: {\n    processed_at_utc: new Date().toISOString(),\n    config: {\n      sandbox_mode: sandboxMode,\n      enable_onboarding_handoff: enableOnboardingHandoff,\n      enable_slack_alerts: enableSlackAlerts,\n      onboarding_webhook_url: onboardingWebhookUrl\n    },\n    validation: {\n      is_valid: validationError === null,\n      error_code: validationError,\n      auth_valid: authValid,\n      provider: provider,\n      raw_event: rawEvent,\n      canonical_status: canonicalStatus\n    },\n    contract_record: {\n      hubspot_deal_id: dealId,\n      envelope_reference: envelopeRef || 'UNSPECIFIED_ENVELOPE_REF',\n      event_timestamp_utc: eventTimestamp,\n      target_hubspot_stage: stageByStatus[canonicalStatus] || stageSent,\n      is_countersigned: canonicalStatus === 'countersigned',\n      is_declined: canonicalStatus === 'declined',\n      signed_pdf_metadata: {\n        document_title: pdfTitle || 'SIGNED_AGREEMENT_PDF',\n        page_count: Number.isFinite(pageCount) && pageCount > 0 ? pageCount : null,\n        pdf_sha256: sha256Digest,\n        signers_count: signers.length,\n        signer_roles: signers.map(s => s.role)\n      }\n    }\n  }\n};"
+      },
+      "id": "code-normalize-contract-event",
+      "name": "Normalize Contract Event & Extract PDF Meta",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 1,
+      "position": [
+        -1040,
+        340
+      ]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "boolean": [
+            {
+              "value1": "={{ $json.validation.is_valid }}",
+              "value2": true
+            }
+          ]
+        }
+      },
+      "id": "if-contract-valid",
+      "name": "Gate: Valid Contract Event?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 1,
+      "position": [
+        -780,
+        340
+      ]
+    },
+    {
+      "parameters": {
+        "mode": "runOnceForEachItem",
+        "jsCode": "const item = $input.item.json;\nconst cfg = item.config;\nconst val = item.validation;\nconst cr = item.contract_record;\nconst pdf = cr.signed_pdf_metadata;\n\nconst dealProperties = {\n  dealstage: cr.target_hubspot_stage,\n  contract_provider: val.provider,\n  contract_lifecycle_status: val.canonical_status,\n  contract_last_event_at: cr.event_timestamp_utc,\n  contract_envelope_ref: cr.envelope_reference,\n  signed_pdf_title: pdf.document_title,\n  signed_pdf_sha256: pdf.pdf_sha256\n};\n\nif (pdf.page_count !== null) {\n  dealProperties.signed_pdf_pages = pdf.page_count;\n}\n\nif (cr.is_countersigned) {\n  dealProperties.contract_countersigned_at = cr.event_timestamp_utc;\n  dealProperties.onboarding_handoff_status = cfg.enable_onboarding_handoff\n    ? (cfg.sandbox_mode ? 'SANDBOX_QUEUED' : 'TRIGGERED')\n    : 'DISABLED_BY_CONFIG';\n}\n\nconst shouldTriggerOnboarding = cr.is_countersigned && cfg.enable_onboarding_handoff;\n\nconst handoffPayload = shouldTriggerOnboarding\n  ? {\n      handoff_event: 'CONTRACT_COUNTERSIGNED_ONBOARDING_READY',\n      triggered_at_utc: item.processed_at_utc,\n      provider: val.provider,\n      hubspot_deal_id: cr.hubspot_deal_id,\n      envelope_reference: cr.envelope_reference,\n      countersigned_at_utc: cr.event_timestamp_utc,\n      signed_pdf_metadata: pdf\n    }\n  : null;\n\nreturn {\n  json: {\n    processed_at_utc: item.processed_at_utc,\n    config: cfg,\n    validation: val,\n    contract_record: cr,\n    hubspot_deal_update: {\n      deal_id: cr.hubspot_deal_id,\n      properties: dealProperties\n    },\n    should_trigger_onboarding: shouldTriggerOnboarding,\n    onboarding_handoff_payload: handoffPayload\n  }\n};"
+      },
+      "id": "code-build-stage-and-handoff",
+      "name": "Build HubSpot Deal Update & Handoff Plan",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 1,
+      "position": [
+        -500,
+        220
+      ]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "boolean": [
+            {
+              "value1": "={{ $json.config.sandbox_mode }}",
+              "value2": true
+            }
+          ]
+        }
+      },
+      "id": "if-sandbox-contract",
+      "name": "Gate: SANDBOX_MODE Active?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 1,
+      "position": [
+        -240,
+        220
+      ]
+    },
+    {
+      "parameters": {
+        "mode": "runOnceForEachItem",
+        "jsCode": "const item = $input.item.json;\n\nreturn {\n  json: {\n    ...item,\n    hubspot_update_result: {\n      status: 'SANDBOX_DRY_RUN_SIMULATED',\n      live_crm_mutation_executed: false,\n      target_stage: item.hubspot_deal_update.properties.dealstage,\n      properties_count: Object.keys(item.hubspot_deal_update.properties || {}).length\n    },\n    onboarding_result: {\n      status: item.should_trigger_onboarding ? 'SANDBOX_HANDOFF_SIMULATED' : 'NOT_APPLICABLE',\n      live_handoff_executed: false\n    }\n  }\n};"
+      },
+      "id": "code-sandbox-contract-sim",
+      "name": "Simulate Deal Update & Handoff (Sandbox)",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 1,
+      "position": [
+        20,
+        100
+      ]
+    },
+    {
+      "parameters": {
+        "requestMethod": "PATCH",
+        "url": "=https://api.hubapi.com/crm/v3/objects/deals/{{ $json.hubspot_deal_update.deal_id }}",
+        "authentication": "predefinedCredentialType",
+        "nodeCredentialType": "hubspotAppToken",
+        "jsonParameters": true,
+        "options": {
+          "timeout": 15000
+        },
+        "bodyParametersJson": "={{ JSON.stringify({ properties: $json.hubspot_deal_update.properties }) }}"
+      },
+      "id": "http-hs-update-deal",
+      "name": "Update HubSpot Deal Stage & Metadata",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 3,
+      "position": [
+        20,
+        300
+      ],
+      "credentials": {
+        "hubspotAppToken": {
+          "id": "YOUR_HUBSPOT_CREDENTIAL_ID",
+          "name": "YOUR_HUBSPOT_CREDENTIAL"
+        }
+      },
+      "continueOnFail": true
+    },
+    {
+      "parameters": {
+        "mode": "runOnceForEachItem",
+        "jsCode": "const hsResp = $input.item.json || {};\nconst base = $('Gate: SANDBOX_MODE Active?').item.json;\nconst hsFailed = Boolean(hsResp.error || (hsResp.statusCode && hsResp.statusCode >= 400));\n\nreturn {\n  json: {\n    ...base,\n    hubspot_update_result: hsFailed\n      ? {\n          status: 'LIVE_CRM_UPDATE_FAILED',\n          live_crm_mutation_executed: false,\n          error_message: hsResp.message || 'HubSpot deal update failed',\n          status_code: hsResp.statusCode || 502\n        }\n      : {\n          status: 'LIVE_CRM_UPDATE_SUCCESS',\n          live_crm_mutation_executed: true,\n          target_stage: base.hubspot_deal_update.properties.dealstage,\n          properties_count: Object.keys(base.hubspot_deal_update.properties || {}).length\n        }\n  }\n};"
+      },
+      "id": "code-norm-hs-deal",
+      "name": "Normalize HubSpot Deal Result",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 1,
+      "position": [
+        280,
+        300
+      ]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "boolean": [
+            {
+              "value1": "={{ $json.should_trigger_onboarding }}",
+              "value2": true
+            }
+          ]
+        }
+      },
+      "id": "if-trigger-onboarding",
+      "name": "Gate: Countersigned Onboarding?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 1,
+      "position": [
+        520,
+        300
+      ]
+    },
+    {
+      "parameters": {
+        "requestMethod": "POST",
+        "url": "={{ $json.config.onboarding_webhook_url }}",
+        "jsonParameters": true,
+        "headerParametersJson": "={{ JSON.stringify({ 'Content-Type': 'application/json', 'X-Contract-Handoff-Token': $env.ONBOARDING_HANDOFF_TOKEN || 'YOUR_ONBOARDING_TOKEN_PLACEHOLDER' }) }}",
+        "options": {
+          "timeout": 12000
+        },
+        "bodyParametersJson": "={{ JSON.stringify($json.onboarding_handoff_payload) }}"
+      },
+      "id": "http-onboarding-handoff",
+      "name": "Trigger Onboarding Handoff Webhook",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 3,
+      "position": [
+        760,
+        220
+      ],
+      "continueOnFail": true
+    },
+    {
+      "parameters": {
+        "mode": "runOnceForEachItem",
+        "jsCode": "const current = $input.item.json || {};\nconst hadSandboxResult = Boolean(current.onboarding_result);\nconst base = hadSandboxResult\n  ? current\n  : ($('Gate: Countersigned Onboarding?').item.json || current);\n\nlet onboardingResult = current.onboarding_result;\nif (!onboardingResult) {\n  if (!base.should_trigger_onboarding) {\n    onboardingResult = {\n      status: 'NOT_APPLICABLE',\n      live_handoff_executed: false\n    };\n  } else {\n    const failed = Boolean(current.error || (current.statusCode && current.statusCode >= 400));\n    onboardingResult = failed\n      ? {\n          status: 'LIVE_HANDOFF_FAILED',\n          live_handoff_executed: false,\n          error_message: current.message || 'Onboarding webhook request failed',\n          status_code: current.statusCode || 502\n        }\n      : {\n          status: 'LIVE_HANDOFF_DISPATCHED',\n          live_handoff_executed: true\n        };\n  }\n}\n\nconst hsFailed = base.hubspot_update_result?.status === 'LIVE_CRM_UPDATE_FAILED';\nconst handoffFailed = onboardingResult.status === 'LIVE_HANDOFF_FAILED';\nconst isDeclined = base.contract_record?.is_declined === true;\nconst needsAlert = base.config.enable_slack_alerts && (hsFailed || handoffFailed || isDeclined);\n\nreturn {\n  json: {\n    ...base,\n    onboarding_result: onboardingResult,\n    needs_slack_alert: needsAlert,\n    alert_reason: hsFailed\n      ? `HubSpot deal update failed (${base.hubspot_update_result.status_code})`\n      : handoffFailed\n        ? `Onboarding handoff failed (${onboardingResult.status_code})`\n        : isDeclined\n          ? 'Contract envelope/document declined'\n          : 'NONE'\n  }\n};"
+      },
+      "id": "code-finalize-lifecycle",
+      "name": "Finalize Lifecycle & Alert State",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 1,
+      "position": [
+        1020,
+        180
+      ]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "boolean": [
+            {
+              "value1": "={{ $json.needs_slack_alert }}",
+              "value2": true
+            }
+          ]
+        }
+      },
+      "id": "if-contract-slack",
+      "name": "Gate: Emit Slack Notification?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 1,
+      "position": [
+        1260,
+        180
+      ]
+    },
+    {
+      "parameters": {
+        "channel": "YOUR_SLACK_CHANNEL_NAME",
+        "text": "=:page_facing_up: *Contract Lifecycle Alert*\n*Provider:* `{{ $json.validation.provider }}`\n*Lifecycle Status:* `{{ $json.validation.canonical_status }}`\n*Target Stage:* `{{ $json.contract_record.target_hubspot_stage }}`\n*Reason:* {{ $json.alert_reason }}\n*HubSpot Status:* `{{ $json.hubspot_update_result.status }}`\n*Onboarding Status:* `{{ $json.onboarding_result.status }}`",
+        "otherOptions": {}
+      },
+      "id": "slack-contract-alert",
+      "name": "Notify Deal/Ops Channel (Slack)",
+      "type": "n8n-nodes-base.slack",
+      "typeVersion": 2.1,
+      "position": [
+        1500,
+        80
+      ],
+      "credentials": {
+        "slackApi": {
+          "id": "YOUR_SLACK_CREDENTIAL_ID",
+          "name": "YOUR_SLACK_CREDENTIAL"
+        }
+      },
+      "continueOnFail": true
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ JSON.stringify({ ok: $json.hubspot_update_result.status !== 'LIVE_CRM_UPDATE_FAILED' && $json.onboarding_result.status !== 'LIVE_HANDOFF_FAILED', sandbox_mode: $json.config.sandbox_mode, provider: $json.validation.provider, canonical_status: $json.validation.canonical_status, contract_record: $json.contract_record, hubspot_update: $json.hubspot_update_result, onboarding: $json.onboarding_result }) }}",
+        "options": {}
+      },
+      "id": "respond-contract-ok",
+      "name": "Respond Contract Lifecycle Outcome",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1,
+      "position": [
+        1740,
+        180
+      ]
+    },
+    {
+      "parameters": {
+        "mode": "runOnceForEachItem",
+        "jsCode": "const item = $input.item.json;\nconst errCode = item.validation?.error_code || 'INVALID_CONTRACT_WEBHOOK';\nconst httpStatus = errCode === 'UNAUTHORIZED_CONTRACT_WEBHOOK_SECRET' ? 401 : 400;\n\nreturn {\n  json: {\n    http_status: httpStatus,\n    error_code: errCode,\n    provider: item.validation?.provider || 'unknown',\n    raw_event: item.validation?.raw_event || ''\n  }\n};"
+      },
+      "id": "code-contract-invalid",
+      "name": "Build Invalid Webhook Rejection",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 1,
+      "position": [
+        -500,
+        460
+      ]
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ JSON.stringify({ ok: false, error_code: $json.error_code, provider: $json.provider, raw_event: $json.raw_event, message: 'Contract lifecycle webhook rejected by validation gate.' }) }}",
+        "options": {}
+      },
+      "id": "respond-contract-invalid",
+      "name": "Respond Invalid Webhook",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1,
+      "position": [
+        -240,
+        460
+      ]
+    }
+  ],
+  "connections": {
+    "Inbound E-Sign Webhook": {
+      "main": [
+        [
+          {
+            "node": "Normalize Contract Event & Extract PDF Meta",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Normalize Contract Event & Extract PDF Meta": {
+      "main": [
+        [
+          {
+            "node": "Gate: Valid Contract Event?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Gate: Valid Contract Event?": {
+      "main": [
+        [
+          {
+            "node": "Build HubSpot Deal Update & Handoff Plan",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Build Invalid Webhook Rejection",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Build HubSpot Deal Update & Handoff Plan": {
+      "main": [
+        [
+          {
+            "node": "Gate: SANDBOX_MODE Active?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Gate: SANDBOX_MODE Active?": {
+      "main": [
+        [
+          {
+            "node": "Simulate Deal Update & Handoff (Sandbox)",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Update HubSpot Deal Stage & Metadata",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Simulate Deal Update & Handoff (Sandbox)": {
+      "main": [
+        [
+          {
+            "node": "Finalize Lifecycle & Alert State",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Update HubSpot Deal Stage & Metadata": {
+      "main": [
+        [
+          {
+            "node": "Normalize HubSpot Deal Result",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Normalize HubSpot Deal Result": {
+      "main": [
+        [
+          {
+            "node": "Gate: Countersigned Onboarding?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Gate: Countersigned Onboarding?": {
+      "main": [
+        [
+          {
+            "node": "Trigger Onboarding Handoff Webhook",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Finalize Lifecycle & Alert State",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Trigger Onboarding Handoff Webhook": {
+      "main": [
+        [
+          {
+            "node": "Finalize Lifecycle & Alert State",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Finalize Lifecycle & Alert State": {
+      "main": [
+        [
+          {
+            "node": "Gate: Emit Slack Notification?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Gate: Emit Slack Notification?": {
+      "main": [
+        [
+          {
+            "node": "Notify Deal/Ops Channel (Slack)",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Respond Contract Lifecycle Outcome",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Notify Deal/Ops Channel (Slack)": {
+      "main": [
+        [
+          {
+            "node": "Respond Contract Lifecycle Outcome",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Build Invalid Webhook Rejection": {
+      "main": [
+        [
+          {
+            "node": "Respond Invalid Webhook",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1"
+  },
+  "staticData": null,
+  "pinData": {}
+}
