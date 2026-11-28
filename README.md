@@ -52,6 +52,8 @@ Sales and revenue operations teams often rely on manual deal stage updates or un
 
 ## Architecture & Node Breakdown
 
+![Workflow Overview](assets/workflow-overview.png)
+
 ### Visual Flow Diagram (Mermaid)
 
 ```mermaid
